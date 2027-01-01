@@ -1,5 +1,6 @@
 """Tests for gettext extraction and translation of the tags directive"""
 
+import re
 from pathlib import Path
 
 import pytest
@@ -93,3 +94,22 @@ def test_xml_builder_visits_intro_text(app: SphinxTestApp):
         assert "tag_1" in xml
         assert "tag2" in xml
 
+
+@pytest.mark.sphinx(
+    "xml",
+    testroot="i18n",
+    srcdir="i18n-xml-translated",
+    confoverrides={"language": "zh_TW"},
+)
+def test_translated_intro_is_marked_translated(app: SphinxTestApp):
+    _compile_catalogs(Path(app.srcdir))
+    app.build(force_all=True)
+
+    for docname in DOCUMENTS:
+        xml = (Path(app.outdir) / f"{docname}.xml").read_text(encoding="utf8")
+        assert re.search(r'<_TagsIntroText[^>]*translated="1"', xml)
+        assert "本頁標記：" in xml
+        # Tag names stay untranslated even though the catalog has entries.
+        assert "TAG1_TRANSLATED" not in xml
+        assert "tag_1" in xml
+        assert "tag2" in xml

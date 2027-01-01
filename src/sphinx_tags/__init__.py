@@ -37,6 +37,7 @@ class _TagsIntroText(nodes.inline, addnodes.translatable):
     def apply_translated_message(self, original_message, translated_message):
         self.children = []
         self += nodes.Text(translated_message)
+        self["translated"] = True
 
 
 def _visit_tags_intro_text(self, node):
