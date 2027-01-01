@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import List
 
 from docutils import nodes
+from sphinx import addnodes
 from sphinx.errors import ExtensionError
 from sphinx.util.docutils import SphinxDirective
 from sphinx.util.logging import getLogger
@@ -16,6 +17,35 @@ from sphinx.util.rst import textwidth
 __version__ = "0.4"
 
 logger = getLogger("sphinx-tags")
+
+
+class _TagsIntroText(nodes.inline, addnodes.translatable):
+    """Inline node holding the intro text of the tags paragraph.
+
+    The paragraph itself cannot be translated as a whole, because that would
+    replace the generated tag links and badges with plain text. Only this
+    intro text is extracted and translated.
+    """
+
+    def preserve_original_messages(self):
+        self["raw_text"] = self.astext()
+
+    def extract_original_messages(self):
+        text = self.get("raw_text", self.astext())
+        return [text] if text else []
+
+    def apply_translated_message(self, original_message, translated_message):
+        self.children = []
+        self += nodes.Text(translated_message)
+        self["translated"] = True
+
+
+def _visit_tags_intro_text(self, node):
+    self.visit_inline(node)
+
+
+def _depart_tags_intro_text(self, node):
+    self.depart_inline(node)
 
 
 class TagLinks(SphinxDirective):
@@ -79,7 +109,14 @@ class TagLinks(SphinxDirective):
         tag_dir = Path(self.env.app.srcdir) / self.env.app.config.tags_output_dir
         result = nodes.paragraph()
         result["classes"] = ["tags"]
-        result += nodes.inline(text=f"{self.env.app.config.tags_intro_text} ")
+        # The paragraph contains generated tag links/badges, so it must not be
+        # translated as a whole; tag names are not translated either. Only the
+        # intro text comes from configuration and is translatable.
+        result["translatable"] = False
+        intro = _TagsIntroText(text=self.env.app.config.tags_intro_text)
+        self.set_source_info(intro)
+        result += intro
+        result += nodes.Text(" ")
         count = 0
 
         current_doc_dir = Path(self.env.doc2path(self.env.docname)).parent
@@ -489,6 +526,16 @@ def setup(app):
     # this will not work?
     app.connect("builder-inited", update_tags)
     app.add_directive("tags", TagLinks)
+    app.add_node(
+        _TagsIntroText,
+        html=(_visit_tags_intro_text, _depart_tags_intro_text),
+        latex=(_visit_tags_intro_text, _depart_tags_intro_text),
+        text=(_visit_tags_intro_text, _depart_tags_intro_text),
+        man=(_visit_tags_intro_text, _depart_tags_intro_text),
+        texinfo=(_visit_tags_intro_text, _depart_tags_intro_text),
+        xml=(_visit_tags_intro_text, _depart_tags_intro_text),
+        pseudoxml=(_visit_tags_intro_text, _depart_tags_intro_text),
+    )
 
     return {
         "version": __version__,

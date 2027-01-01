@@ -39,3 +39,4 @@
 
 - Added support for tags in directive body
 - Added ref label to tag pages, in the format `sphx_tag_<tagname>`
+- Make only the tags intro text translatable, keeping tag links and badges intact
