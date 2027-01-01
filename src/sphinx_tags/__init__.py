@@ -4,8 +4,10 @@ import json
 import os
 import re
 from fnmatch import fnmatch
+from functools import cache
+from itertools import takewhile
 from pathlib import Path
-from typing import List, Optional
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional
 
 from docutils import nodes
 from sphinx import addnodes
@@ -14,6 +16,9 @@ from sphinx.util.docutils import SphinxDirective
 from sphinx.util.logging import getLogger
 from sphinx.util.matching import get_matching_files
 from sphinx.util.rst import textwidth
+
+if TYPE_CHECKING:
+    from markdown_it import MarkdownIt
 
 __version__ = "0.4"
 
@@ -292,18 +297,12 @@ class Entry:
         self.filepath = entrypath
         # self.tags = tags
         # Read tags (for the first time) to create the tag pages
-        text = self.filepath.read_text(encoding="utf8")
-        lines = text.split("\n")
-        if self.filepath.suffix == ".rst":
-            self.tags = _read_rst_tags(lines)
-        elif self.filepath.suffix == ".md":
-            self.tags = _read_md_tags(lines)
-        elif self.filepath.suffix == ".ipynb":
-            self.tags = _read_ipynb_tags(text)
-        else:
+        read_tags = TAG_READERS.get(self.filepath.suffix)
+        if read_tags is None:
             raise ValueError(
                 "Unknown file extension. Currently, only .rst, .md .ipynb are supported."
             )
+        self.tags = read_tags(self.filepath.read_text(encoding="utf8"))
 
     def assign_to_tags(self, tag_dict):
         """Append ourself to tags"""
@@ -339,7 +338,8 @@ LITERAL_DIRECTIVES = {
 RST_DIRECTIVE_RE = re.compile(r"^\.\.\s+(?P<name>[\w:-]+)::(?P<args>.*)$")
 # Leading whitespace and any bullets or enumerators, e.g. "- " or "  1. "
 LIST_PREFIX_RE = re.compile(r"^\s*(?:(?:[-*+•]|\(?(?:\d+|[a-zA-Z#])[.)])\s+)*")
-MD_FENCE_RE = re.compile(r"^(?P<marker>`{3,}|~{3,}|:{3,})(?P<info>.*)$")
+# Raw notebook cell formats that nbsphinx parses as rst
+RST_MIMETYPES = {"text/restructuredtext", "text/x-rst"}
 MD_DIRECTIVE_RE = re.compile(r"^\{(?P<name>[^}]+)\}(?P<args>.*)$")
 
 
@@ -351,59 +351,44 @@ def _split_tags(lines: List[str]) -> List[str]:
     return [tag for tag in tags if tag]
 
 
-def _indent(line: str) -> int:
-    return len(line) - len(line.lstrip())
-
-
-def _content_indent(line: str) -> int:
-    """Get the column where a line's content starts, after any list markers"""
-    return LIST_PREFIX_RE.match(line).end()
+def _in_block(line: str, indent: int) -> bool:
+    """Check if a line belongs to an rst block with indented markup"""
+    return not line.strip() or len(line) - len(line.lstrip()) > indent
 
 
 def _is_rst_comment(text: str, next_line: str) -> bool:
-    """Check if (stripped) text that isn't a directive starts an rst comment, i.e. explicit
-    markup that is not a target, footnote/citation, or substitution definition
-    """
+    """Check if non-directive text starts an rst comment (like a footnote/citation)"""
     if text == "..":
         # If followed by a blank line, this is an empty comment, which has no content
         return bool(next_line.strip())
     return text.startswith(".. ") and not text[3:].lstrip().startswith(("_", "[", "|"))
 
 
-def _rst_directive_content(lines: List[str], start: int, indent: int) -> List[str]:
-    """Get the content lines of a directive with the given indent, beginning at ``start``"""
-    content = []
-    for line in lines[start:]:
-        if line.strip() and _indent(line) <= indent:
-            break
-        content.append(line)
-    return content
-
-
-def _read_rst_tags(lines: List[str]) -> List[str]:
+def _read_rst_tags(text: str) -> List[str]:
     """Get tags from the first ``.. tags::`` directive in an rst document, ignoring any
     inside literal blocks, literal directives (like ``code-block``), and comments
     """
+    lines = text.split("\n")
     # While set, skip lines indented past this level (content of a literal block or comment)
     skip_indent: Optional[int] = None
 
     for i, line in enumerate(lines):
         if skip_indent is not None:
-            if not line.strip() or _indent(line) > skip_indent:
+            if _in_block(line, skip_indent):
                 continue
             skip_indent = None
 
-        indent = _content_indent(line)
-        text = line[indent:].strip()
-        directive = RST_DIRECTIVE_RE.match(text)
+        indent = LIST_PREFIX_RE.match(line).end()
+        stripped = line[indent:].strip()
+        directive = RST_DIRECTIVE_RE.match(stripped)
         if directive:
             if directive["name"] == "tags":
-                content = _rst_directive_content(lines, i + 1, indent)
+                content = takewhile(lambda ln: _in_block(ln, indent), lines[i + 1 :])
                 return _split_tags([directive["args"], *content])
             is_literal = directive["name"] in LITERAL_DIRECTIVES
         else:
             next_line = lines[i + 1] if i + 1 < len(lines) else ""
-            is_literal = text.endswith("::") or _is_rst_comment(text, next_line)
+            is_literal = stripped.endswith("::") or _is_rst_comment(stripped, next_line)
 
         if is_literal:
             skip_indent = indent
@@ -411,108 +396,61 @@ def _read_rst_tags(lines: List[str]) -> List[str]:
     return []
 
 
-def _match_md_fence(text: str) -> Optional[re.Match]:
-    """Match (stripped) text that opens or closes a backtick, tilde, or colon fence"""
-    fence = MD_FENCE_RE.match(text)
-    # Backtick fence info strings can't contain backticks; otherwise it's inline code
-    if fence and fence["marker"][0] == "`" and "`" in fence["info"]:
-        return None
-    return fence
+@cache
+def _md_parser() -> "MarkdownIt":
+    """Get a CommonMark parser with MyST's colon fences (installed with myst-parser)"""
+    from markdown_it import MarkdownIt
+    from mdit_py_plugins.colon_fence import colon_fence_plugin
+
+    return MarkdownIt("commonmark").use(colon_fence_plugin)
 
 
-def _closes_md_fence(line: str, opening_marker: str) -> bool:
-    """Check if a line closes the fence that was opened with the given marker"""
-    fence = _match_md_fence(line.strip())
-    return (
-        fence is not None
-        and fence["marker"].startswith(opening_marker)
-        and not fence["info"]
-    )
-
-
-def _md_fence_content(lines: List[str], start: int, opening_marker: str) -> List[str]:
-    """Get the content lines of a fence, beginning at ``start``"""
-    content = []
-    for line in lines[start:]:
-        if _closes_md_fence(line, opening_marker):
-            break
-        content.append(line)
-    return content
-
-
-def _read_md_tags(lines: List[str]) -> List[str]:
+def _read_md_tags(text: str) -> List[str]:
     """Get tags from the first ``{tags}`` directive in a MyST document, ignoring any inside
     code blocks, literal directives (like ``{code-block}``), and HTML comments.
     Also finds ``.. tags::`` directives inside ``{eval-rst}``.
     """
-    # Markers of the currently open fences, innermost last
-    open_markers: List[str] = []
-    # Whether the innermost open fence is literal, i.e. its content isn't parsed
-    in_literal = False
-    in_comment = False
-    # Content indents of the current (nested) list items, after the document's own indent
-    list_indents = [0]
-
-    for i, line in enumerate(lines):
-        if in_comment:
-            in_comment = "-->" not in line
+    for token in _md_parser().parse(text):
+        if token.type not in ("fence", "colon_fence"):
             continue
-        if open_markers and _closes_md_fence(line, open_markers[-1]):
-            open_markers.pop()
-            in_literal = False
-            continue
-        if in_literal or not line.strip():
+        directive = MD_DIRECTIVE_RE.match(token.info.strip())
+        if not directive:
             continue
 
-        while _indent(line) < list_indents[-1]:
-            list_indents.pop()
-        # Indented code block
-        if _indent(line) - list_indents[-1] >= 4:
-            continue
-        indent = _content_indent(line)
-        if indent > _indent(line):
-            list_indents.append(indent)
-
-        text = line[indent:].strip()
-        if text.startswith("<!--"):
-            in_comment = "-->" not in text
-            continue
-        fence = _match_md_fence(text)
-        if not fence:
-            continue
-
-        marker = fence["marker"]
-        directive = MD_DIRECTIVE_RE.match(fence["info"].strip())
-        name = directive["name"] if directive else None
+        name = directive["name"]
         if name == "tags":
-            content = _md_fence_content(lines, i + 1, marker)
-            return _split_tags([directive["args"], *content])
+            return _split_tags([directive["args"], *token.content.split("\n")])
         if name == "eval-rst":
-            if tags := _read_rst_tags(_md_fence_content(lines, i + 1, marker)):
-                return tags
-
-        open_markers.append(marker)
-        in_literal = name is None or name == "eval-rst" or name in LITERAL_DIRECTIVES
+            tags = _read_rst_tags(token.content)
+        elif name not in LITERAL_DIRECTIVES:
+            # Other directives parse their content as MyST
+            tags = _read_md_tags(token.content)
+        else:
+            continue
+        if tags:
+            return tags
 
     return []
 
 
 def _read_ipynb_tags(text: str) -> List[str]:
-    """Get tags from the first ``.. tags::`` directive in a notebook's raw rst cells,
-    ignoring all other cells, which nbsphinx doesn't parse as rst
-    """
+    """Get tags from the first tags directive in a notebook's raw rst cells"""
     for cell in json.loads(text).get("cells", []):
         mimetype = cell.get("metadata", {}).get("raw_mimetype", "")
-        if (
-            cell.get("cell_type") != "raw"
-            or mimetype.lower() != "text/restructuredtext"
-        ):
+        if cell.get("cell_type") != "raw" or mimetype.lower() not in RST_MIMETYPES:
             continue
         # Cell source may be either a single string or a list of lines
         source = "".join(cell.get("source", []))
-        if tags := _read_rst_tags(source.split("\n")):
+        if tags := _read_rst_tags(source):
             return tags
     return []
+
+
+TAG_READERS: Dict[str, Callable[[str], List[str]]] = {
+    ".rst": _read_rst_tags,
+    ".md": _read_md_tags,
+    ".ipynb": _read_ipynb_tags,
+}
 
 
 def _normalize_tag(tag: str, dashes: bool = False) -> str:
@@ -532,8 +470,7 @@ def _normalize_display_tag(tag: str) -> str:
 
     Example: '  Tag:with (extra   whitespace) ' -> 'Tag:with (extra whitespace)'
     """
-    tag = tag.replace("\\n", "\n").strip('"').strip()
-    return re.sub(r"\s+", " ", tag)
+    return re.sub(r"\s+", " ", tag).strip()
 
 
 def tagpage(tags, outdir, title, extension, tags_index_head):

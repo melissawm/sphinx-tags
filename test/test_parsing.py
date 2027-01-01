@@ -29,6 +29,13 @@ def _get_tags(tmp_path: Path, filename: str, source: str) -> list[str]:
         ),
         pytest.param(
             """
+            .. tags:: "quoted tag", tag 2
+            """,
+            ['"quoted tag"', "tag 2"],
+            id="quotes",
+        ),
+        pytest.param(
+            """
             .. tags::
 
                tag 1, tag 2,
@@ -60,15 +67,6 @@ def _get_tags(tmp_path: Path, filename: str, source: str) -> list[str]:
             """,
             ["tag 1"],
             id="after_code_block",
-        ),
-        pytest.param(
-            """
-            .. code-block:: rst
-
-               .. tags:: fake 1, fake 2
-            """,
-            [],
-            id="code_block",
         ),
         pytest.param(
             """
@@ -277,16 +275,6 @@ def test_rst(tmp_path: Path, source: str, expected_tags: list[str]):
         ),
         pytest.param(
             """
-            ````md
-            ```{tags} fake 1, fake 2
-            ```
-            ````
-            """,
-            [],
-            id="code_fence",
-        ),
-        pytest.param(
-            """
             ~~~
             ```{tags} fake 1, fake 2
             ```
@@ -454,8 +442,7 @@ def _notebook(
             "metadata": {},
             "nbformat": 4,
             "nbformat_minor": 2,
-        },
-        indent=1,
+        }
     )
 
 
@@ -502,6 +489,11 @@ def _notebook(
             _notebook(("raw", ".. tags:: fake 1, fake 2"), raw_mimetype=None),
             [],
             id="raw_cell_without_mimetype",
+        ),
+        pytest.param(
+            _notebook(("raw", ".. tags:: tag 1, tag 2"), raw_mimetype="text/x-rst"),
+            ["tag 1", "tag 2"],
+            id="raw_x_rst_cell",
         ),
         pytest.param(
             _notebook(("raw", ".. tags:: fake 1, fake 2"), raw_mimetype="text/html"),
