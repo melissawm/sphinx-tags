@@ -80,3 +80,16 @@ def test_translated_intro_keeps_links_and_badges(app: SphinxTestApp):
             assert html.count("sd-badge") >= 2
         else:
             assert html.count('class="reference external"') >= 2
+
+
+@pytest.mark.sphinx("xml", testroot="i18n", srcdir="i18n-xml")
+def test_xml_builder_visits_intro_text(app: SphinxTestApp):
+    app.build(force_all=True)
+
+    for docname in DOCUMENTS:
+        xml = (Path(app.outdir) / f"{docname}.xml").read_text(encoding="utf8")
+        assert "<_TagsIntroText" in xml
+        assert "Tags in this page:" in xml
+        assert "tag_1" in xml
+        assert "tag2" in xml
+

@@ -39,6 +39,14 @@ class _TagsIntroText(nodes.inline, addnodes.translatable):
         self += nodes.Text(translated_message)
 
 
+def _visit_tags_intro_text(self, node):
+    self.visit_inline(node)
+
+
+def _depart_tags_intro_text(self, node):
+    self.depart_inline(node)
+
+
 class TagLinks(SphinxDirective):
     """Custom directive for adding tags to Sphinx-generated files.
 
@@ -517,6 +525,16 @@ def setup(app):
     # this will not work?
     app.connect("builder-inited", update_tags)
     app.add_directive("tags", TagLinks)
+    app.add_node(
+        _TagsIntroText,
+        html=(_visit_tags_intro_text, _depart_tags_intro_text),
+        latex=(_visit_tags_intro_text, _depart_tags_intro_text),
+        text=(_visit_tags_intro_text, _depart_tags_intro_text),
+        man=(_visit_tags_intro_text, _depart_tags_intro_text),
+        texinfo=(_visit_tags_intro_text, _depart_tags_intro_text),
+        xml=(_visit_tags_intro_text, _depart_tags_intro_text),
+        pseudoxml=(_visit_tags_intro_text, _depart_tags_intro_text),
+    )
 
     return {
         "version": __version__,
