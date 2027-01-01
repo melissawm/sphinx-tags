@@ -40,3 +40,4 @@
 - Added support for tags in directive body
 - Added ref label to tag pages, in the format `sphx_tag_<tagname>`
 - Make only the tags intro text translatable, keeping tag links and badges intact
+- Ignore tags directive examples in code blocks, literal blocks, comments, and non-raw notebook cells

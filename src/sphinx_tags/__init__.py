@@ -1,10 +1,13 @@
 """Sphinx extension to create tags for documentation pages."""
 
+import json
 import os
 import re
 from fnmatch import fnmatch
+from functools import cache
+from itertools import takewhile
 from pathlib import Path
-from typing import List
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional
 
 from docutils import nodes
 from sphinx import addnodes
@@ -13,6 +16,9 @@ from sphinx.util.docutils import SphinxDirective
 from sphinx.util.logging import getLogger
 from sphinx.util.matching import get_matching_files
 from sphinx.util.rst import textwidth
+
+if TYPE_CHECKING:
+    from markdown_it import MarkdownIt
 
 __version__ = "0.4"
 
@@ -84,24 +90,9 @@ class TagLinks(SphinxDirective):
         if not (self.arguments or self.content):
             raise ExtensionError("No tags passed to 'tags' directive.")
 
-        page_tags = []
-        # normalize white space and remove "\n"
-        if self.arguments:
-            page_tags.extend(
-                [_normalize_display_tag(tag) for tag in self.arguments[0].split(",")]
-            )
-        if self.content:
-            # self.content: StringList(['different, tags,', 'separated'],
-            #                          items=[(path, lineno), (path, lineno)])
-            page_tags.extend(
-                [
-                    _normalize_display_tag(tag)
-                    for tag in ",".join(self.content).split(",")
-                ]
-            )
-        # Remove empty elements from page_tags
-        # (can happen after _normalize_tag())
-        page_tags = list(filter(None, page_tags))
+        # self.content: StringList(['different, tags,', 'separated'],
+        #                          items=[(path, lineno), (path, lineno)])
+        page_tags = _split_tags([*self.arguments, *self.content])
 
         # validate if tags meet the requirements set by config
         self.validate(page_tags)
@@ -306,42 +297,12 @@ class Entry:
         self.filepath = entrypath
         # self.tags = tags
         # Read tags (for the first time) to create the tag pages
-        self.lines = self.filepath.read_text(encoding="utf8").split("\n")
-        if self.filepath.suffix == ".rst":
-            tagstart = ".. tags::"
-            tagend = ""  # empty line
-        elif self.filepath.suffix == ".md":
-            tagstart = "```{tags}"
-            tagend = "```"
-        elif self.filepath.suffix == ".ipynb":
-            tagstart = '".. tags::'
-            tagend = "]"
-        else:
+        read_tags = TAG_READERS.get(self.filepath.suffix)
+        if read_tags is None:
             raise ValueError(
                 "Unknown file extension. Currently, only .rst, .md .ipynb are supported."
             )
-
-        # tagline = [line for line in self.lines if tagstart in line]
-        # tagblock is all content until the next new empty line
-        tagblock = []
-        reading = False
-        for line in self.lines:
-            line = line.strip()
-            if tagstart in line:
-                reading = True
-                line = line.split(tagstart)[1]
-                tagblock.extend(line.split(","))
-            else:
-                if reading and line == tagend:
-                    # tagblock now contains at least one tag
-                    if tagblock != [""]:
-                        break
-                if reading:
-                    tagblock.extend(line.split(","))
-
-        self.tags = []
-        if tagblock:
-            self.tags = [_normalize_display_tag(tag) for tag in tagblock if tag]
+        self.tags = read_tags(self.filepath.read_text(encoding="utf8"))
 
     def assign_to_tags(self, tag_dict):
         """Append ourself to tags"""
@@ -353,6 +314,143 @@ class Entry:
     def relpath(self, root_dir) -> Path:
         """Get this entry's path relative to the given root directory"""
         return Path(os.path.relpath(self.filepath, root_dir))
+
+
+# Directives whose content is not parsed as markup, so a tags directive inside one of
+# these is only an example, not a real tag
+LITERAL_DIRECTIVES = {
+    "code",
+    "code-block",
+    "code-cell",
+    "doctest",
+    "ipython",
+    "literalinclude",
+    "math",
+    "parsed-literal",
+    "raw",
+    "sourcecode",
+    "testcleanup",
+    "testcode",
+    "testoutput",
+    "testsetup",
+}
+
+RST_DIRECTIVE_RE = re.compile(r"^\.\.\s+(?P<name>[\w:-]+)::(?P<args>.*)$")
+# Leading whitespace and any bullets or enumerators, e.g. "- " or "  1. "
+LIST_PREFIX_RE = re.compile(r"^\s*(?:(?:[-*+•]|\(?(?:\d+|[a-zA-Z#])[.)])\s+)*")
+# Raw notebook cell formats that nbsphinx parses as rst
+RST_MIMETYPES = {"text/restructuredtext", "text/x-rst"}
+MD_DIRECTIVE_RE = re.compile(r"^\{(?P<name>[^}]+)\}(?P<args>.*)$")
+
+
+def _split_tags(lines: List[str]) -> List[str]:
+    """Split comma-separated tags spread over one or more lines, and normalize them for
+    display
+    """
+    tags = [_normalize_display_tag(tag) for tag in ",".join(lines).split(",")]
+    return [tag for tag in tags if tag]
+
+
+def _in_block(line: str, indent: int) -> bool:
+    """Check if a line belongs to an rst block with indented markup"""
+    return not line.strip() or len(line) - len(line.lstrip()) > indent
+
+
+def _is_rst_comment(text: str, next_line: str) -> bool:
+    """Check if non-directive text starts an rst comment (like a footnote/citation)"""
+    if text == "..":
+        # If followed by a blank line, this is an empty comment, which has no content
+        return bool(next_line.strip())
+    return text.startswith(".. ") and not text[3:].lstrip().startswith(("_", "[", "|"))
+
+
+def _read_rst_tags(text: str) -> List[str]:
+    """Get tags from the first ``.. tags::`` directive in an rst document, ignoring any
+    inside literal blocks, literal directives (like ``code-block``), and comments
+    """
+    lines = text.split("\n")
+    # While set, skip lines indented past this level (content of a literal block or comment)
+    skip_indent: Optional[int] = None
+
+    for i, line in enumerate(lines):
+        if skip_indent is not None:
+            if _in_block(line, skip_indent):
+                continue
+            skip_indent = None
+
+        indent = LIST_PREFIX_RE.match(line).end()
+        stripped = line[indent:].strip()
+        directive = RST_DIRECTIVE_RE.match(stripped)
+        if directive:
+            if directive["name"] == "tags":
+                content = takewhile(lambda ln: _in_block(ln, indent), lines[i + 1 :])
+                return _split_tags([directive["args"], *content])
+            is_literal = directive["name"] in LITERAL_DIRECTIVES
+        else:
+            next_line = lines[i + 1] if i + 1 < len(lines) else ""
+            is_literal = stripped.endswith("::") or _is_rst_comment(stripped, next_line)
+
+        if is_literal:
+            skip_indent = indent
+
+    return []
+
+
+@cache
+def _md_parser() -> "MarkdownIt":
+    """Get a CommonMark parser with MyST's colon fences (installed with myst-parser)"""
+    from markdown_it import MarkdownIt
+    from mdit_py_plugins.colon_fence import colon_fence_plugin
+
+    return MarkdownIt("commonmark").use(colon_fence_plugin)
+
+
+def _read_md_tags(text: str) -> List[str]:
+    """Get tags from the first ``{tags}`` directive in a MyST document, ignoring any inside
+    code blocks, literal directives (like ``{code-block}``), and HTML comments.
+    Also finds ``.. tags::`` directives inside ``{eval-rst}``.
+    """
+    for token in _md_parser().parse(text):
+        if token.type not in ("fence", "colon_fence"):
+            continue
+        directive = MD_DIRECTIVE_RE.match(token.info.strip())
+        if not directive:
+            continue
+
+        name = directive["name"]
+        if name == "tags":
+            return _split_tags([directive["args"], *token.content.split("\n")])
+        if name == "eval-rst":
+            tags = _read_rst_tags(token.content)
+        elif name not in LITERAL_DIRECTIVES:
+            # Other directives parse their content as MyST
+            tags = _read_md_tags(token.content)
+        else:
+            continue
+        if tags:
+            return tags
+
+    return []
+
+
+def _read_ipynb_tags(text: str) -> List[str]:
+    """Get tags from the first tags directive in a notebook's raw rst cells"""
+    for cell in json.loads(text).get("cells", []):
+        mimetype = cell.get("metadata", {}).get("raw_mimetype", "")
+        if cell.get("cell_type") != "raw" or mimetype.lower() not in RST_MIMETYPES:
+            continue
+        # Cell source may be either a single string or a list of lines
+        source = "".join(cell.get("source", []))
+        if tags := _read_rst_tags(source):
+            return tags
+    return []
+
+
+TAG_READERS: Dict[str, Callable[[str], List[str]]] = {
+    ".rst": _read_rst_tags,
+    ".md": _read_md_tags,
+    ".ipynb": _read_ipynb_tags,
+}
 
 
 def _normalize_tag(tag: str, dashes: bool = False) -> str:
@@ -372,8 +470,7 @@ def _normalize_display_tag(tag: str) -> str:
 
     Example: '  Tag:with (extra   whitespace) ' -> 'Tag:with (extra whitespace)'
     """
-    tag = tag.replace("\\n", "\n").strip('"').strip()
-    return re.sub(r"\s+", " ", tag)
+    return re.sub(r"\s+", " ", tag).strip()
 
 
 def tagpage(tags, outdir, title, extension, tags_index_head):
